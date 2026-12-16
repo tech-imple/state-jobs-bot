@@ -104,8 +104,6 @@ SOURCES = {
                          "feed": "https://biharjob.co.in/feed/"},
     "assamcareer":      {"kind": "rss", "home_state": "Assam",
                          "feed": "https://www.assamcareer.com/feeds/posts/default?alt=rss"},
-    "jobofassam":       {"kind": "rss", "home_state": "Assam",
-                         "feed": "https://www.jobofassam.com/feeds/posts/default?alt=rss"},
     "marugujarat":      {"kind": "rss", "home_state": "Gujarat",
                          "feed": "https://www.marugujarat.in/feed/"},
     "mahabharti":       {"kind": "rss", "home_state": "Maharashtra",
@@ -190,11 +188,11 @@ CENTRAL_HINTS = (r"\b(ssc|upsc|rrb|ibps|sbi|rbi|lic|nabard|sebi|drdo|isro|bsf|cr
 
 def detect_state(text, fallback):
     t = text.lower()
+    if re.search(CENTRAL_HINTS, t):       # central bodies first: "Bank of Maharashtra", "AIIMS Patna"
+        return "All India (Central)"
     for state, rx in STATE_HINTS.items():
         if re.search(rx, t):
             return state
-    if re.search(CENTRAL_HINTS, t):
-        return "All India (Central)"
     return fallback
 
 
@@ -215,6 +213,8 @@ def fetch(url, retries=3):
             log.warning("HTTP %s on %s (try %d)", r.status_code, url, attempt)
         except requests.RequestException as e:
             log.warning("%s on %s (try %d)", e, url, attempt)
+            if "NameResolution" in str(e) or "Name or service not known" in str(e):
+                return None          # domain does not exist - retrying won't help
         time.sleep(4 * attempt)
     return None
 
@@ -262,8 +262,13 @@ def date_after(text, phrase_rx):
 
 
 def find_vacancies(text):
-    m = re.search(r"(\d[\d,]*)\s*(?:posts?|vacanc|पद)", text or "", re.I)
-    return m.group(1).replace(",", "") if m else ""
+    """'1,748 Posts' / '131 Lower Primary (LP) Teacher Posts' -> count (never a year)."""
+    for m in re.finditer(r"(\d[\d,]*)\s*[A-Za-z()&/\- ]{0,40}?\b(?:posts?|vacanc\w*|पद)",
+                         text or "", re.I):
+        n = m.group(1).replace(",", "")
+        if n.isdigit() and not 2000 <= int(n) <= 2100:
+            return n
+    return ""
 
 
 def h(*parts):
@@ -429,37 +434,68 @@ def scrape_update_page(name, cfg):
     return parse_table(html, cfg["url"], name, cfg["stage"]), 1
 
 
+def blog_item(name, cfg, title, link, body_html=""):
+    stage = detect_stage(title) if title else None
+    if not stage:
+        return None
+    body_soup = BeautifulSoup(body_html, "lxml") if body_html else None
+    body = clean(body_soup.get_text(" ")) if body_soup else ""
+    pdf = body_soup.find("a", href=re.compile(r"\.pdf($|\?)", re.I)) if body_soup else None
+    org = re.split(r"\s+(?:recruitment|bharti|vacancy|notification|admit|answer|result|"
+                   r"exam|hall|cut|final|jobs?)\b", title, maxsplit=1, flags=re.I)[0]
+    row = item(source=name, stage=stage, title=title, org=org.strip(" -–:|"),
+               post=title, link=link, page=link,
+               state=detect_state(title, cfg["home_state"]),
+               vacancies=find_vacancies(title) or find_vacancies(body[:400]),
+               last_date=date_after(title + " " + body,
+                                    r"last date|closing date|apply (?:on|before|till|by)|अंतिम तिथि"),
+               notif_link=pdf["href"] if pdf else "")
+    if stage == "Exam Date":
+        row["event_date"] = date_after(title + " " + body,
+                                       r"exam date|exam on|held on|exam will be held on")
+    return row
+
+
+POST_URL = re.compile(r"/\d{4}/\d{2}/[^/]+|/[a-z0-9]+(?:-[a-z0-9]+){2,}/?$", re.I)
+
+
+def html_post_links(html, base):
+    """Fallback when a 'feed' returns a web page: read the post links on it."""
+    host = re.sub(r"^https?://(www\.)?", "", base).split("/")[0]
+    seen, out = set(), []
+    for a in BeautifulSoup(html, "lxml").find_all("a", href=True):
+        href = urljoin(base, a["href"]).split("#")[0]
+        title = clean(a.get_text(" "))
+        if host not in href or href in seen or len(title) < 25 or not POST_URL.search(href):
+            continue
+        seen.add(href)
+        out.append((title, href))
+    return out
+
+
 def scrape_rss(name, cfg):
-    xml = fetch(cfg["feed"])
-    if not xml:
+    text = fetch(cfg["feed"])
+    if not text:
         return None, 1
     out = []
-    for it in BeautifulSoup(xml, "xml").find_all(["item", "entry"]):
-        title = clean(it.title.get_text() if it.title else "")
-        stage = detect_stage(title) if title else None
-        if not stage:
-            continue
-        lt = it.find("link")
-        link = (lt.get("href") or clean(lt.get_text())) if lt else ""
-        body_tag = it.find("encoded") or it.find("description") or it.find("content") \
-            or it.find("summary")
-        body_html = body_tag.get_text() if body_tag else ""
-        body_soup = BeautifulSoup(body_html, "lxml")
-        body = clean(body_soup.get_text(" "))
-        pdf = body_soup.find("a", href=re.compile(r"\.pdf($|\?)", re.I))
-        org = re.split(r"\s+(?:recruitment|bharti|vacancy|notification|admit|answer|result|"
-                       r"exam|hall|cut|final|jobs?)\b", title, maxsplit=1, flags=re.I)[0]
-        row = item(source=name, stage=stage, title=title, org=org.strip(" -–:|"),
-                   post=title, link=link, page=link,
-                   state=detect_state(title, cfg["home_state"]),
-                   vacancies=find_vacancies(title) or find_vacancies(body[:400]),
-                   last_date=date_after(title + " " + body,
-                                        r"last date|closing date|apply (?:on|before|till|by)|अंतिम तिथि"),
-                   notif_link=pdf["href"] if pdf else "")
-        if stage == "Exam Date":
-            row["event_date"] = date_after(title + " " + body,
-                                           r"exam date|exam on|held on|exam will be held on")
-        out.append(row)
+    soup = BeautifulSoup(text, "xml")
+    entries = soup.find_all(["item", "entry"])
+    if entries:
+        for it in entries:
+            title = clean(it.title.get_text() if it.title else "")
+            lt = it.find("link")
+            link = (lt.get("href") or clean(lt.get_text())) if lt else ""
+            body_tag = it.find("encoded") or it.find("description") or it.find("content") \
+                or it.find("summary")
+            row = blog_item(name, cfg, title, link, body_tag.get_text() if body_tag else "")
+            if row:
+                out.append(row)
+    else:   # not a feed (site returned its web page) -> read post titles + links
+        log.info("  [%s] no feed items - reading post links from the page", name)
+        for title, link in html_post_links(text, cfg["feed"]):
+            row = blog_item(name, cfg, title, link)
+            if row:
+                out.append(row)
     return out, 1
 
 
