@@ -2,7 +2,7 @@ name: State Govt Jobs + Exam Lifecycle -> Google Sheet (daily)
 on:
   schedule:
     - cron: "30 1 * * *"   # 07:00 IST every day
-  workflow_dispatch:
+  workflow_dispatch:        # "Run workflow" button for manual runs
 jobs:
   scrape:
     runs-on: ubuntu-latest
@@ -15,3 +15,11 @@ jobs:
         env:
           GSHEET_ID: ${{ secrets.GSHEET_ID }}
           GOOGLE_CREDS_JSON: ${{ secrets.GOOGLE_CREDS_JSON }}
+      - name: Keep a backup of the sheet as it was before this run (90 days)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheet-backup-${{ github.run_number }}
+          path: backups/
+          retention-days: 90
+          if-no-files-found: ignore
