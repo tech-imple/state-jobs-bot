@@ -475,7 +475,8 @@ class Tracker:
         self.today = today
         self.by_org = {}
         for r in recs:
-            self._index(r)
+            if r.get("Recruitment ID"):
+                self._index(r)
         self.new_updates = []
 
     def _index(self, r):
@@ -500,7 +501,7 @@ class Tracker:
         return None, "", ok, toks
 
     def add_update(self, rec, stage, it, match, event_date=""):
-        uid = h(rec["Recruitment ID"], stage, event_date or "")
+        uid = "U" + h(rec["Recruitment ID"], stage, event_date or "")
         if uid in self.upd_ids:
             return False
         self.upd_ids.add(uid)
@@ -588,25 +589,75 @@ class SheetStore:
             raise SystemExit(f'Tab "{name}": first {len(header)} headers changed - restore them.')
         return ws
 
-    def load(self):
+    def _rec_rows(self):
         vals = self.rec.get_all_values()[1:]
-        recs = [dict(zip(REC_COLS, (v + [""] * len(REC_COLS))[:len(REC_COLS)])) for v in vals]
+        return [dict(zip(REC_COLS, (v + [""] * len(REC_COLS))[:len(REC_COLS)])) for v in vals]
+
+    def load(self):
+        recs = self._rec_rows()
+        self.loaded_rows = len(recs)
+        backup(REC_TAB, self.rec.get_all_values())     # full copy, incl. your own columns
+        backup(UPD_TAB, self.upd.get_all_values())
         upd_ids = set(self.upd.col_values(1)[1:])
         return recs, upd_ids
 
     def save(self, recs, updates, log_rows):
-        if recs:   # rewrite only columns A..R; rows only ever appended, never reordered
-            last_col = chr(ord("A") + len(REC_COLS) - 1)
-            need = len(recs) + 1
-            if self.rec.row_count < need:
-                self.rec.add_rows(need - self.rec.row_count + 100)
-            self.rec.update([[r[c] for c in REC_COLS] for r in recs],
-                            f"A2:{last_col}{need}", value_input_option="USER_ENTERED")
-        if updates:
+        """Never deletes or clears anything.
+        - Updates / Run Log: append new rows at the bottom only.
+        - Recruitments: existing rows -> only EMPTY cells are filled, plus the
+          bot-owned status cells (Current Stage, Last Update, Latest Update Link,
+          Sources) and Last Date / Vacancies when a change was detected.
+          New recruitments -> appended at the bottom.
+        - Values are written exactly as given (RAW), never re-interpreted."""
+        if updates:   # timeline first: if anything fails later, nothing is lost
             self.upd.append_rows([[u[c] for c in UPD_COLS] for u in updates],
-                                 value_input_option="USER_ENTERED")
+                                 value_input_option="RAW")
+        if recs:
+            current = self._rec_rows()     # re-read: keep anything edited during the run
+            if len(current) < self.loaded_rows or len(recs) < len(current):
+                raise SystemExit("Safety stop: Recruitments has fewer rows than expected - "
+                                 "nothing written to Recruitments. Check the sheet.")
+            last_col = chr(ord("A") + len(REC_COLS) - 1)
+            changes = []
+            for i, (old, new) in enumerate(zip(current, recs), start=2):
+                if old["Recruitment ID"] != new["Recruitment ID"]:
+                    raise SystemExit(f"Safety stop: row {i} changed while the bot ran "
+                                     "(rows sorted/inserted?) - nothing written. Re-run.")
+                row = [merge_cell(c, old[c], new[c]) for c in REC_COLS]
+                if row != [old[c] for c in REC_COLS]:
+                    changes.append({"range": f"A{i}:{last_col}{i}", "values": [row]})
+            if changes:
+                self.rec.batch_update(changes, value_input_option="RAW")
+            extra = recs[len(current):]
+            if extra:
+                self.rec.append_rows([[r[c] for c in REC_COLS] for r in extra],
+                                     value_input_option="RAW", table_range="A1")
         if log_rows:
-            self.log.append_rows(log_rows, value_input_option="USER_ENTERED")
+            self.log.append_rows(log_rows, value_input_option="RAW")
+
+
+BOT_OWNED = {"Current Stage", "Last Update", "Latest Update Link", "Sources"}
+BOT_MAY_UPDATE = {"Last Date", "Vacancies", "Exam Date"}   # only when the bot saw a change
+
+
+def merge_cell(col, old, new):
+    """Decide what goes into one existing cell. Never blanks a filled cell."""
+    if not new:
+        return old                      # bot has nothing -> keep what's there
+    if not old:
+        return new                      # empty cell -> fill it
+    if col in BOT_OWNED or col in BOT_MAY_UPDATE:
+        return new                      # status / detected change
+    return old                          # anything else you or the bot wrote stays
+
+
+def backup(name, values):
+    """Save a full copy of a tab before writing. GitHub keeps these 90 days."""
+    os.makedirs("backups", exist_ok=True)
+    stamp = datetime.now(IST).strftime("%Y-%m-%d_%H%M")
+    with open(os.path.join("backups", f"{stamp}_{name}.csv"), "w", newline="",
+              encoding="utf-8-sig") as f:
+        csv.writer(f).writerows(values)
 
 
 class CsvStore:
